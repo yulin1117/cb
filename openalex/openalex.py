@@ -301,7 +301,9 @@ def get_works_for_topic(topic_url: str, n: int = 5000, random_state: int = 42,
     ft_model=_get_fasttext_model()
     st_model=_get_specter_model()
     def is_complete_work(w: dict) -> bool:
-        """Apply the same screening as load_topic_title_abstract() would."""
+        """check all meta data exist"""
+        if not w.get("id"):
+            return False
         if w.get("type") not in ALLOWED_TYPES:
             return False
         if w.get("language") != "en":
@@ -320,6 +322,47 @@ def get_works_for_topic(topic_url: str, n: int = 5000, random_state: int = 42,
         if len(combined) < 500:
             return False
 
+        # 3. 必要 Metadata 存在性檢查
+        if not w.get("publication_year"):
+            return False
+
+        # 4. Venue & Venue Type 檢查
+        primary_loc = w.get("primary_location") or {}
+        source = primary_loc.get("source") or {}
+        venue_name = primary_loc.get("raw_source_name") or source.get("display_name")
+        venue_type = source.get("type")
+        if not venue_name or not venue_type:
+            return False
+
+        # 5. Field 檢查
+        primary_topic = w.get("primary_topic") or {}
+        field_obj = primary_topic.get("field") or {}
+        if not field_obj.get("display_name"):
+            return False
+
+        # 6. Authorships 結構與衍生欄位檢查 (Authors, Institutions, Countries)
+        authorships = w.get("authorships") or []
+        if not isinstance(authorships, list) or len(authorships) == 0:
+            return False
+
+        has_valid_author: bool = any((a.get("author") or {}).get("display_name") for a in authorships if isinstance(a, dict))
+        has_valid_inst = any((a.get("institutions") or []) for a in authorships if isinstance(a, dict))
+        has_valid_country = any((a.get("countries") or []) for a in authorships if isinstance(a, dict))
+        if not (has_valid_author and has_valid_inst and has_valid_country):
+            return False
+
+        # 7. Open Access Status 檢查
+        oa = w.get("open_access") or {}
+        if not oa.get("oa_status"):
+            return False
+
+        # 8. Impact 欄位 (Citation Count & Citation Percentile)
+        if w.get("cited_by_count") is None:
+            return False
+        pct_obj = w.get("citation_normalized_percentile") or {}
+        if pct_obj.get("value") is None:
+            return False
+
         return True
 
     # -----------------------------
@@ -334,7 +377,27 @@ def get_works_for_topic(topic_url: str, n: int = 5000, random_state: int = 42,
 
     # Push the cheap filters into the API call (does not change criteria; just reduces waste)
     type_filter = "|".join(sorted(ALLOWED_TYPES))
-    select_fields = "id,title,type,language,abstract_inverted_index"
+    select_fields = ",".join([
+        "id",
+        "language",
+        #content
+        "title",
+        "abstract_inverted_index",
+        #bibl
+        "authorships",
+        "publication_year",
+        "primary_location",
+        "primary_topic",
+        #descriptive
+        "type",
+        "open_access",
+        #IMPACT
+        "cited_by_count",
+        "citation_normalized_percentile",
+        "institutions_distinct_count",
+        "countries_distinct_count"
+    ])
+
 
     complete_works: list[dict] = []
     seen_ids: set[str] = set()
@@ -416,7 +479,6 @@ def get_works_for_topic(topic_url: str, n: int = 5000, random_state: int = 42,
                 # 3b. abstract detection: maintain relaxed threshold 0.2 (allow some non-English content in abstract)
                 if not abstract_lang_detect(abstract, ft_model, threshold=0.2):
                     continue
-
                 # 4. Content match check (SentenceTransformer check)
                 if not content_detect(title, abstract, st_model):
                     continue

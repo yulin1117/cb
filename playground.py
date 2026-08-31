@@ -3,7 +3,7 @@ from openalex.data_analysis import dataset_to_csv, eda
 from openalex.openalex import get_openalex_topics, get_works_for_topic, load_topic_title_abstract
 from openalex.topic_clustering import create_openalex_dataset, select_openalex_topics
 
-model = "moonshotai/Kimi-K2.7-Code"
+model = "Qwen/Qwen3.8-27B"
 # model = "meta-llama/Llama-4-Scout-17B-16E-Instruct"
 
 # llm = LLM(model=model)
@@ -43,6 +43,6 @@ model = "moonshotai/Kimi-K2.7-Code"
 
 # TODO Tobias: Adjust position bias mitigation -> from 20 runs to 5 runs -> queue +4 with seeded random shuffle per run -> ensure 1-4, 5-8, 9-12, 13-16, 17-20
 
-#create_openalex_dataset(n_per_field=1, works_n=8000, random_state=42)
-dataset_to_csv()
+create_openalex_dataset(n_per_field=1, works_n=8000, random_state=42)
+#dataset_to_csv()
 #eda()

@@ -13,7 +13,7 @@ class SimpleScadsLLM:
     Directly posts HTTP payloads to ScaDS AI endpoint without relying on project-native classes,
     preventing abstract-class violations, circular imports, and token overhead.
     """
-    def __init__(self, model: str = "moonshotai/Kimi-K2.7-Code", temperature: float = 0.0):
+    def __init__(self, model: str = "Qwen/Qwen3.8-27B", temperature: float = 0.0):
         self.model = model
         self.temperature = temperature
         self.api_url = "https://llm.scads.ai/v1/chat/completions"
@@ -74,7 +74,7 @@ class SimpleScadsLLM:
             raise RuntimeError(f"Direct API call failed: {e}")
 
 def run_llm_final_check(topic_url: str, selected_cluster: int, representative_abstracts: int = 50,
-                        model: str = "moonshotai/Kimi-K2.7-Code", llm_instance: Any = None,
+                        model: str = "Qwen/Qwen3.8-27B", llm_instance: Any = None,
                         out_root: str = os.path.join("../out", "topics")) -> tuple[int, list[dict]]:
     """
     LLM Final Check block acting as a quality gate filter.
@@ -178,6 +178,7 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
             f"1. `match` (boolean): Does the abstract semantically align with the title? Return false if misplaced or describing an unrelated study.\n"
             f"2. `eng` (boolean): Is the text predominantly English? Minor foreign proper nouns, institution names, or native parenthetical terms are acceptable. Return false if non-English content exceeds 50% in Title, or 20% in Abstract.\n"
             f"3. `clean` (boolean): Is the format clean like a standard publication? Return false if text contains PDF/OCR noise (e.g. broken words like 'com-press', 'ques- tionnaire'), HTML tags (<p>, <i>, &amp;), truncation, paywall notices, or redirection text. (1-2 standard DOI/publisher links at the end are acceptable).\n\n"
+            f"4. `cutoff` (boolean): Is the final sentence of the abstract truncated, broken, or abruptly cut off (e.g., ends mid-sentence without proper closing punctuation, ends with trailing prepositions/conjunctions like 'and', 'the', or ends with '...')? Return true if cut off/incomplete, or false if it ends with a complete, proper sentence.\n\n"
             f"### DATA:\n"
             f"- Title: {title}\n"
             f"- Abstract: {abstract}\n\n"
@@ -187,6 +188,7 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
             f'  "match": true,\n'
             f'  "eng": true,\n'
             f'  "clean": true,\n'
+            f'  "cutoff": false,\n'
             f'  "explanation": "Provide a 1-sentence summary of what the paper is about. If any criteria fail (false), explain specifically why."\n'
             f"}}\n"
             f"Do not include any preamble, conversational text, or side notes outside the JSON block."
@@ -218,6 +220,7 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
         match_val = False
         eng_val = False
         clean_val = False
+        cutoff_val = True 
         explanation = "Failed to parse explanation."
         parsed_successfully = False
 
@@ -227,6 +230,7 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
             match_val = bool(json_data.get("match", False))
             eng_val = bool(json_data.get("eng", False))
             clean_val = bool(json_data.get("clean", False))
+            cutoff_val = bool(json_data.get("cutoff", True))
             explanation = str(json_data.get("explanation") or json_data.get("reason") or "Direct parsed.")
             parsed_successfully = True
         except json.JSONDecodeError:
@@ -244,6 +248,7 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
                     match_val = bool(json_data.get("match", False))
                     eng_val = bool(json_data.get("eng", False))
                     clean_val = bool(json_data.get("clean", False))
+                    cutoff_val = bool(json_data.get("cutoff", True))
                     explanation = str(json_data.get("explanation") or json_data.get("reason") or "Fenced code parsed.")
                     parsed_successfully = True
                 except json.JSONDecodeError:
@@ -258,6 +263,7 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
                     match_val = bool(json_data.get("match", False))
                     eng_val = bool(json_data.get("eng", False))
                     clean_val = bool(json_data.get("clean", False))
+                    cutoff_val = bool(json_data.get("cutoff", True))
                     explanation = str(json_data.get("explanation") or json_data.get("reason") or "Raw curly parsed.")
                     parsed_successfully = True
                 except json.JSONDecodeError:
@@ -265,10 +271,13 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
 
         # 🧪 Level 4: Fallback heuristic string inspection
         if not parsed_successfully:
-            if '"match": true' in clean_answer or '"match":true' in clean_answer: match_val = True
-            if '"eng": true' in clean_answer or '"eng":true' in clean_answer: eng_val = True
-            if '"clean": true' in clean_answer or '"clean":true' in clean_answer: clean_val = True
-            
+            # 透過 \s* 自動容忍任意空白/換行，['"] 同時相容單雙引號
+            match_val = bool(re.search(r'[\'"]match[\'"]\s*:\s*true', clean_answer))
+            eng_val = bool(re.search(r'[\'"]eng[\'"]\s*:\s*true', clean_answer))
+            clean_val = bool(re.search(r'[\'"]clean[\'"]\s*:\s*true', clean_answer))
+            cutoff_val =not( bool(re.search(r'[\'"]cutoff[\'"]\s*:\s*false', clean_answer)))
+
+
             exp_match = re.search(r'["\']explanation["\']\s*:\s*["\'](.*?)["\']', raw_text, re.IGNORECASE)
             if exp_match:
                 explanation = exp_match.group(1)
@@ -277,10 +286,11 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
                 explanation = f"[NLP Fallback] {cleaned_reason[:150]}..."
 
         # Calculate logical pass condition
-        pass_val = match_val and eng_val and clean_val
-
-        #print(f"[{idx:02d}] Paper: {title[:35]}... | Match: {match_val} | Eng: {eng_val} | Clean: {clean_val} | Pass: {pass_val}")
-        #print(f"Expl: {explanation[:90]}...")
+        pass_val = match_val and eng_val and clean_val and (not cutoff_val)
+        #debug print statements for auditing
+        if idx <= 3 or not parsed_successfully:
+            print(f"[{idx:02d}] | title: {title[:35]}... |abstract: {abstract}| Match: {match_val} | Eng: {eng_val} | Clean: {clean_val} | Cutoff: {cutoff_val} | Pass: {pass_val}")
+            print(f"Expl: {explanation}...")
         # Update cache dictionary with new record
         audited_cache[work_id] = {
             "id":work_id,
@@ -290,6 +300,7 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
             "match": match_val,
             "eng": eng_val,
             "clean": clean_val,
+            "cutoff": cutoff_val,
             "pass": pass_val,
             "llm_explanation": explanation
         }

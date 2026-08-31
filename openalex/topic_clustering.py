@@ -716,7 +716,7 @@ def cluster_topic(
     return representatives, cluster_sizes, cluster_metrics, selected_cluster
 
 
-def run_topic_gpt(topic_url: str, model: str = "moonshotai/Kimi-K2.7-Code", temperature: float = 0.2,
+def run_topic_gpt(topic_url: str, model: str = "Qwen/Qwen3.8-27B", temperature: float = 0.2,
                   representative_abstracts: int = 50, out_root: str = os.path.join("../out", "topics")) \
         -> dict[int, dict[str, Any]]:
     """
@@ -928,7 +928,7 @@ def run_topic_gpt(topic_url: str, model: str = "moonshotai/Kimi-K2.7-Code", temp
 def run_topic_gpt_on_verified_papers(
         topic_url: str,
         verified_papers: List[Dict[str, Any]],
-        model: str = "moonshotai/Kimi-K2.7-Code",
+        model: str = "Qwen/Qwen3.8-27B",
         temperature: float = 0.2,
         out_root: str = os.path.join("../out", "topics")
 ) -> Dict[str, Any]:

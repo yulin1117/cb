@@ -190,10 +190,18 @@ def _fetch_work_from_openalex(
 
     return None
 
-
+def _extract_field(work: dict[str, Any]) -> str:
+    """
+    primary_topic -> field -> display_name
+    """
+    primary_topic = work.get("primary_topic")
+    if isinstance(primary_topic, dict):
+        field_obj = primary_topic.get("field")
+        if isinstance(field_obj, dict) and field_obj.get("display_name"):
+            return str(field_obj.get("display_name")).strip()
+    return ""
 def _work_to_row(
     work: dict[str, Any],
-    field: str,
     topic_name: str,
 ) -> dict[str, Any]:
     work_id = _strip_openalex_id(work.get("id", ""))
@@ -238,7 +246,7 @@ def _work_to_row(
 
     return {
         # Context
-        "field": field,
+        "field": _extract_field(work),
         "topic": topic_name,
         # Paper ID
         "id": work_id,
@@ -352,9 +360,6 @@ def dataset_to_csv(
             print(f"Skipping {topic_id}: failed to load JSON files ({e})")
             continue
 
-        # Extract 'field' (umbrella topic) and 'topic_name'
-        field = labels.get("umbrella_display_name", "") or topic_id
-
         cluster_result = labels.get("cluster_result", {})
         if isinstance(cluster_result, dict):
             topic_name = cluster_result.get("topic_name", "")
@@ -390,7 +395,6 @@ def dataset_to_csv(
             # Check if paper is already in existing CSV cache
             if paper_id in existing_papers:
                 cached_row = existing_papers[paper_id].copy()
-                cached_row["field"] = field
                 cached_row["topic"] = topic_name
                 # Ensure all target keys exist
                 for key in fieldnames:
@@ -408,7 +412,6 @@ def dataset_to_csv(
 
             row = _work_to_row(
                 work=work,
-                field=field,
                 topic_name=topic_name,
             )
             rows.append(row)
