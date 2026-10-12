@@ -43,6 +43,6 @@ model = "Qwen/Qwen3.8-27B"
 
 # TODO Tobias: Adjust position bias mitigation -> from 20 runs to 5 runs -> queue +4 with seeded random shuffle per run -> ensure 1-4, 5-8, 9-12, 13-16, 17-20
 
-create_openalex_dataset(n_per_field=1, works_n=8000, random_state=42)
+#create_openalex_dataset(n_per_field=10, works_n=8000, random_state=42)
 #dataset_to_csv()
-#eda()
+eda()

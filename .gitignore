@@ -22,3 +22,6 @@ out.zip
 slurm-*.out
 *.batch
 .idea/
+
+#log folder
+log/

@@ -133,7 +133,7 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
         try:
             with open(audit_log_path, "r", encoding="utf-8") as f:
                 cached_list = json.load(f)
-                audited_cache = {item["work_id"]: item for item in cached_list}
+                audited_cache = {item["id"]: item for item in cached_list}#modify: work_id->id
             print(f"  📦 Loaded {len(audited_cache)} previously audited records from cache.")
         except Exception as e:
             print(f"  ⚠️ Failed to read audit cache, starting fresh: {e}")
@@ -177,7 +177,7 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
             f"### CRITERIA:\n"
             f"1. `match` (boolean): Does the abstract semantically align with the title? Return false if misplaced or describing an unrelated study.\n"
             f"2. `eng` (boolean): Is the text predominantly English? Minor foreign proper nouns, institution names, or native parenthetical terms are acceptable. Return false if non-English content exceeds 50% in Title, or 20% in Abstract.\n"
-            f"3. `clean` (boolean): Is the format clean like a standard publication? Return false if text contains PDF/OCR noise (e.g. broken words like 'com-press', 'ques- tionnaire'), HTML tags (<p>, <i>, &amp;), truncation, paywall notices, or redirection text. (1-2 standard DOI/publisher links at the end are acceptable).\n\n"
+            f"3. `clean` (boolean): Is the format clean like a standard publication? Return false if text contains PDF/OCR noise (e.g. broken words like 'com-press', 'ques- tionnaire'), HTML tags (<p>, <i>, &amp;), truncation, paywall notices, or redirection text. (1-2 standard DOI/publisher links at the end are acceptable; unrendered LaTeX mathematical expressions or markup such as \\ensuremath, \\frac, or math symbols are acceptable).\n\n"
             f"4. `cutoff` (boolean): Is the final sentence of the abstract truncated, broken, or abruptly cut off (e.g., ends mid-sentence without proper closing punctuation, ends with trailing prepositions/conjunctions like 'and', 'the', or ends with '...')? Return true if cut off/incomplete, or false if it ends with a complete, proper sentence.\n\n"
             f"### DATA:\n"
             f"- Title: {title}\n"
@@ -287,9 +287,9 @@ def run_llm_final_check(topic_url: str, selected_cluster: int, representative_ab
 
         # Calculate logical pass condition
         pass_val = match_val and eng_val and clean_val and (not cutoff_val)
-        #debug print statements for auditing
-        if idx <= 3 or not parsed_successfully:
-            print(f"[{idx:02d}] | title: {title[:35]}... |abstract: {abstract}| Match: {match_val} | Eng: {eng_val} | Clean: {clean_val} | Cutoff: {cutoff_val} | Pass: {pass_val}")
+        #debug print 
+        if clean_val==False:
+            print(f"[{idx:02d}] | title: {title}... |abstract: {abstract}| Match: {match_val} | Eng: {eng_val} | Clean: {clean_val} | Cutoff: {cutoff_val} | Pass: {pass_val}")
             print(f"Expl: {explanation}...")
         # Update cache dictionary with new record
         audited_cache[work_id] = {

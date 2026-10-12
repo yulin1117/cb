@@ -19,6 +19,29 @@ from typing import Any, Dict, List, Optional
 from llm.topic_gpt import TopicGPT
 from openalex.openalex import load_topic_title_abstract, get_openalex_topics, get_works_for_topic
 from llm.llm_final_check import run_llm_final_check
+from pathlib import Path
+import json
+PROGRESS_FILE = Path("../out/progress_status.json")
+
+def load_progress() -> dict:
+    if PROGRESS_FILE.exists():
+        with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"completed_fields": [], "failed_topics": {}}
+
+def mark_field_completed(field_name: str):
+    prog = load_progress()
+    if field_name not in prog["completed_fields"]:
+        prog["completed_fields"].append(field_name)
+    with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+        json.dump(prog, f, indent=2, ensure_ascii=False)
+
+def mark_topic_failed(topic_id: str, reason: str):
+    prog = load_progress()
+    prog["failed_topics"][topic_id] = reason
+    with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+        json.dump(prog, f, indent=2, ensure_ascii=False)
+
 # -----------------------------
 # Helpers: cleaning + stopwords
 # -----------------------------
@@ -521,7 +544,7 @@ def cluster_topic(
     papers: list[dict[str, str]] = load_topic_title_abstract(topic_url)
     if not papers:
         print("No papers loaded.")
-        return {}, {}, {}
+        return {}, {}, {},-1
 
     # Extract ids and texts; keep original dicts aligned by index
     paper_ids: list[str] = [str(p.get("id", "")) for p in papers]
@@ -536,7 +559,7 @@ def cluster_topic(
 
     if not papers:
         print("No usable papers after id/text validation.")
-        return {}, {}, {}
+        return {}, {}, {},-1
 
     # NOTE: lowercasing, if any, happens here via _normalize_text
     texts: list[str] = [_normalize_text(t) for t in texts_raw]
@@ -1252,25 +1275,9 @@ def create_openalex_dataset(n_per_field: int = 10, works_n: int = 10000, random_
     # -----------------------------
     # Select OpenAlex topics (stratified by field)
     # -----------------------------
-    topics_by_field: dict[str, list[str]] = select_openalex_topics(n=n_per_field, random_state=random_state)
-
-    # Flatten topic URLs
-    topic_urls: list[str] = []
-    for _field_name, topic_ids in topics_by_field.items():
-        for tid in topic_ids:
-            tid = str(tid).strip()
-            if not tid:
-                continue
-            # allow either full URL or bare id
-            if tid.startswith("http"):
-                topic_urls.append(tid.rstrip("/"))
-            else:
-                topic_urls.append(f"https://openalex.org/{tid}".rstrip("/"))
-
-    if not topic_urls:
-        print("No topics selected.")
-        return
-
+    topics_by_field: dict[str, list[str]] = select_openalex_topics(n=30, random_state=random_state)#這裡的topic數量是buffer, 以避免失敗要替換topic
+    target_n_per_field = n_per_field#這裡才是每個領域要多少topic
+    
     # -----------------------------
     # Load OpenAlex topic metadata for name + field (id/name)
     # -----------------------------
@@ -1290,145 +1297,193 @@ def create_openalex_dataset(n_per_field: int = 10, works_n: int = 10000, random_
     # -----------------------------
     # Prepare CSV writer
     # -----------------------------
+    prog = load_progress()
     rows: list[dict[str, str]] = []
 
-    total = len(topic_urls)
-    for i, topic_url in enumerate(topic_urls, 1):
-        topic_url = topic_url.rstrip("/")
-        topic_id = topic_url.split("/")[-1]
-
-        print(f"\n[{i}/{total}] Processing topic {topic_id} ...")
-
-        # Metadata lookup
-        meta = topic_meta_by_id.get(topic_url) or topic_meta_by_id.get(topic_id) or {}
-        oa_display_name = str(meta.get("display_name", "")).strip() or topic_id
-
-        field_obj = meta.get("field") if isinstance(meta, dict) else None
-        field_id = ""
-        field_name = ""
-        if isinstance(field_obj, dict):
-            field_id = str(field_obj.get("id", "")).strip()
-            field_name = str(field_obj.get("display_name", "")).strip()
-
-        # Format as requested: name + id
-        openalex_topic_str = f"{oa_display_name} ({topic_id})"
-        if field_name and field_id:
-            field_str = f"{field_name} ({field_id.split('/')[-1]})"
-        elif field_name:
-            field_str = field_name
-        elif field_id:
-            field_str = field_id
-        else:
-            field_str = ""
-
-        # -----------------------------
-        # Run pipeline (with safety)
-        # -----------------------------
-        try:
-            get_works_for_topic(topic_url=topic_url, n=works_n, random_state=random_state)
-        except Exception as e:
-            print(f"  [ERROR] get_works_for_topic failed for {topic_id}: {e}")
+    for field_name, topic_ids in topics_by_field.items():
+        # 🎯 1. 跳過已完成的領域
+        if field_name in prog["completed_fields"]:
+            print(f"⏩ [SKIP FIELD] {field_name} is already completed. Skipping...")
             continue
 
-        selected_payload = {}
-        final_verified_papers = []
-        verified_papers=[]
-        current_reps_budget = 50  
-        loop_round = 1
-        max_resample_attempts = 10
-
-        try:
-            _, _, _, selected_cluster=cluster_topic(topic_url=topic_url, representative_abstracts=current_reps_budget)
-        except Exception as e:
-            print(f"  [ERROR] Initial clustering failed for {topic_id}: {e}")
-            continue
-        
-        # -----------------------------
-        # 4. Incremental LLM Gate Filter Loop
-        # -----------------------------
-        while loop_round <= max_resample_attempts:
-            print(f"🔄 Pipeline round {loop_round} | Budget: top {current_reps_budget} works in Cluster {selected_cluster}...")
-            
-            try:
-                gold_passed_count, verified_papers = run_llm_final_check(
-                    topic_url=topic_url,
-                    selected_cluster=selected_cluster,
-                    representative_abstracts=current_reps_budget
-                )
-            except Exception as check_err:
-                print(f"  [ERROR] LLM Final Gate crashed: {check_err}")
-                gold_passed_count = 0
-            
-            print(f"   📊 Final Gate Audit Result: {gold_passed_count} papers PASSED semantic verification.")
-            
-            if gold_passed_count >= 20:
-                print(f"   🟢 [SUCCESS] Gate passed! Topic {topic_id} secured {gold_passed_count} gold works.")
-                final_verified_papers = verified_papers[:20]  # 取前 20 篇合格論文 (或保留全部)
-                break 
+        print(f"\n📂 Field: {field_name} (Target: {target_n_per_field} topics)")
+        completed_topics_in_field = 0
+        print(f"\n=======================================================")
+        print(f"📂 Field: {field_name} (Target: {target_n_per_field} topics)")
+        print(f"=======================================================")
+        #save the candidate topic URLs (full or bare) for this field
+        candidate_urls = []
+        for tid in topic_ids:
+            tid = str(tid).strip()
+            if not tid:
+                continue
+            # allow either full URL or bare id
+            if tid.startswith("http"):
+                candidate_urls.append(tid.rstrip("/"))
             else:
-                print(f"   ⚠️ [GATE BLOCKED] Only {gold_passed_count} clean works found < 20.")
+                candidate_urls.append(f"https://openalex.org/{tid}".rstrip("/"))
 
-            current_reps_budget += 20  
-            loop_round += 1
-            if loop_round <= max_resample_attempts:
-                print(f"🚀 [SCALING POOL] Expanding search budget to top{current_reps_budget} for the next round...")
-        
-        # -----------------------------
-        # 5. Single-pass TopicGPT Labeling (Only after verification)
-        # -----------------------------
-        if final_verified_papers:
-            print(f"🏷️ [TopicGPT] Generating topic name & description using {len(final_verified_papers)} clean papers...")
+        if not candidate_urls:
+            print("No topics selected.")
+            continue
+        #go through the candidate topics and try to reach the target number of successful topics per field
+        successful_count = 0
+        for candidate_idx, topic_url in enumerate(candidate_urls, 1):
+            topic_id = topic_url.split("/")[-1]
+            # 🎯 2. 跳過已記錄為失敗的 Topic
+            if topic_id in prog["failed_topics"]:
+                print(f"⏩ [SKIP TOPIC] {topic_id} was marked failed: {prog['failed_topics'][topic_id]}")
+                continue
+            print(f"\n[{field_name}] Trying Topic ({candidate_idx}/{len(candidate_urls)}): {topic_id} ...")
+            # Metadata lookup
+            meta =  topic_meta_by_id.get(topic_url) or topic_meta_by_id.get(topic_id) or {}
+            oa_display_name = str(meta.get("display_name", "")).strip() or topic_id
+
+            field_obj = meta.get("field") if isinstance(meta, dict) else None
+            oa_field_id = ""
+            oa_field_name = ""
+            if isinstance(field_obj, dict):
+                oa_field_id = str(field_obj.get("id", "")).strip()
+                oa_field_name = str(field_obj.get("display_name", "")).strip()
+
+            # Format as requested: name + id
+            openalex_topic_str = f"{oa_display_name} ({topic_id})"
+            if oa_field_name and oa_field_id:
+                field_str = f"{oa_field_name} ({oa_field_id.split('/')[-1]})"
+            elif oa_field_name:
+                field_str = oa_field_name
+            elif oa_field_id:
+                field_str = oa_field_id
+            else:
+                field_str = ""
+            # -----------------------------
+            # Step 1: retrieve works for the topic
+            # -----------------------------
             try:
-                selected_payload = run_topic_gpt_on_verified_papers(
-                    topic_url=topic_url,
-                    verified_papers=final_verified_papers
-                )
-            except Exception as gpt_err:
-                print(f"  [WARNING] TopicGPT labeling failed for {topic_id}: {gpt_err}")
-                selected_payload = {
-                    "topic_name": f"Topic_{topic_id}_Cluster_{selected_cluster}",
-                    "description": "Topic description generation failed."
-                }
-
-            final_save_path = os.path.join("../out", "topics", topic_id, "final_verified_papers.json")
+                works = get_works_for_topic(topic_url=topic_url, n=works_n, random_state=random_state)
+                if not works or len(works) < 50:
+                    print(f"  [SKIP] Too few valid papers ({len(works) if works else 0} < 50) for {topic_id}. Trying next candidate.")
+                    continue
+            except Exception as e:
+                print(f"  [ERROR] Paper fetching failed for {topic_id}: {e}")
+                continue
+            # -----------------------------
+            # Step 2: cluster the works and select the best cluster
+            # -----------------------------
+            selected_payload = {}
+            final_verified_papers = []
+            verified_papers=[]
+            current_reps_budget = 50  
+            loop_round = 1
+            max_resample_attempts = 10
+    
             try:
-                with open(final_save_path, "w", encoding="utf-8") as f:
-                    json.dump({
-                        "topic_id": topic_id,
-                        "selected_cluster": selected_cluster,
-                        "topic_name": selected_payload.get("topic_name", ""),
-                        "description": selected_payload.get("description", ""),
-                        "total_verified": len(final_verified_papers),
-                        "budget_used": current_reps_budget,
-                        "papers": final_verified_papers
-                    }, f, ensure_ascii=False, indent=2)
-                print(f"   💾 Successfully stored {len(final_verified_papers)} clean papers to: {final_save_path}")
-            except Exception as save_err:
-                print(f"   [ERROR] Failed to save gold verified papers for {topic_id}: {save_err}")
-        else:
-            print(f"❌ [FAILED] Topic {topic_id} could not reach 20 verified papers after {max_resample_attempts} rounds.")
+                _, _, _, selected_cluster=cluster_topic(topic_url=topic_url, representative_abstracts=current_reps_budget)
+            except Exception as e:
+                print(f"  [ERROR] Initial clustering failed for {topic_id}: {e}")
+                continue
 
-        # -----------------------------
-        # 6. Accumulate CSV Summary Row
-        # -----------------------------
-        ours_topic = str(selected_payload.get("topic_name", "")).strip()
-        ours_desc = str(selected_payload.get("description", "")).strip()
+            if selected_cluster == -1:
+                print(f"  [SKIP] Failed to form valid clusters for {topic_id}. Trying next candidate.")
+                continue
 
-        if not ours_topic:
-            ours_topic = f"(missing topic_name) cluster={selected_cluster}"
+            # -----------------------------
+            # 4. Incremental LLM Gate Filter Loop
+            # -----------------------------
+            while loop_round <= max_resample_attempts:
+                print(f"🔄 Pipeline round {loop_round} | Budget: top {current_reps_budget} works in Cluster {selected_cluster}...")
+                
+                try:
+                    gold_passed_count, verified_papers = run_llm_final_check(
+                        topic_url=topic_url,
+                        selected_cluster=selected_cluster,
+                        representative_abstracts=current_reps_budget
+                    )
+                except Exception as check_err:
+                    print(f"  [ERROR] LLM Final Gate crashed: {check_err}")
+                    gold_passed_count = 0
+                
+                print(f"   📊 Final Gate Audit Result: {gold_passed_count} papers PASSED semantic verification.")
+                
+                if gold_passed_count >= 20:
+                    print(f"   🟢 [SUCCESS] Gate passed! Topic {topic_id} secured {gold_passed_count} gold works.")
+                    final_verified_papers = verified_papers[:20]  # 取前 20 篇合格論文 (或保留全部)
+                    break 
+                else:
+                    print(f"   ⚠️ [GATE BLOCKED] Only {gold_passed_count} clean works found < 20.")
+    
+                current_reps_budget += 20  
+                loop_round += 1
+                if loop_round <= max_resample_attempts:
+                    print(f"🚀 [SCALING POOL] Expanding search budget to top{current_reps_budget} for the next round...")
+             # -----------------------------
+            # 5. Single-pass TopicGPT Labeling (Only after verification)
+            # -----------------------------
+            if final_verified_papers:
+                print(f"🏷️ [TopicGPT] Generating topic name & description using {len(final_verified_papers)} clean papers...")
+                try:
+                    selected_payload = run_topic_gpt_on_verified_papers(
+                        topic_url=topic_url,
+                        verified_papers=final_verified_papers
+                    )
+                except Exception as gpt_err:
+                    print(f"  [WARNING] TopicGPT labeling failed for {topic_id}: {gpt_err}")
+                    selected_payload = {
+                        "topic_name": f"Topic_{topic_id}_Cluster_{selected_cluster}",
+                        "description": "Topic description generation failed."
+                    }
+    
+                final_save_path = os.path.join("../out", "topics", topic_id, "final_verified_papers.json")
+                try:
+                    with open(final_save_path, "w", encoding="utf-8") as f:
+                        json.dump({
+                            "topic_id": topic_id,
+                            "selected_cluster": selected_cluster,
+                            "topic_name": selected_payload.get("topic_name", ""),
+                            "description": selected_payload.get("description", ""),
+                            "total_verified": len(final_verified_papers),
+                            "budget_used": current_reps_budget,
+                            "papers": final_verified_papers
+                        }, f, ensure_ascii=False, indent=2)
+                    print(f"   💾 Successfully stored {len(final_verified_papers)} clean papers to: {final_save_path}")
+                    successful_count += 1
+                    print(f"  ✅ [SUCCESS] Topic {topic_id} completed! ({successful_count}/{target_n_per_field} for {field_name})")
+                except Exception as save_err:
+                    print(f"   [ERROR] Failed to save gold verified papers for {topic_id}: {save_err}")
+                    continue
+            else:
+                print(f"❌ [FAILED] Topic {topic_id} could not reach 20 verified papers after {max_resample_attempts} rounds.")
+                mark_topic_failed(topic_id, "Insufficient clean papers after scaling")
+                continue
+            # -----------------------------
+            # 6. Accumulate CSV Summary Row
+            # -----------------------------
+            ours_topic = str(selected_payload.get("topic_name", "")).strip()
+            ours_desc = str(selected_payload.get("description", "")).strip()
 
-        rows.append({
-            "Topic": ours_topic,
-            "Description": ours_desc,
-            "OpenAlex-Topic": openalex_topic_str,
-            "Field": field_str,
-        })
+            if not ours_topic:
+                ours_topic = f"(missing topic_name) cluster={selected_cluster}"
 
-        print(f"  Completed topic {topic_id} -> Cluster {selected_cluster}: {ours_topic}")
+            rows.append({
+                "Topic": ours_topic,
+                "Description": ours_desc,
+                "OpenAlex-Topic": openalex_topic_str,
+                "Field": field_str,
+            })
+
+            print(f"  Completed topic {topic_id} -> Cluster {selected_cluster}: {ours_topic}")
+            # -----------------------------
+            # 7. Check if target topics per field reached
+            # -----------------------------
+            if successful_count >= target_n_per_field:
+                print(f"\n🎉 Target of {target_n_per_field} topics reached for field: {field_name}!")
+                mark_field_completed(field_name)
+
+                break
     # -----------------------------
     # Write CSV
     # -----------------------------
-    with open(out_csv, "w", encoding="utf-8", newline="") as f:
+    with open(out_csv, "w", encoding="utf-8", newline="") as f:                                                                                                                                
         writer = csv.DictWriter(
             f,
             fieldnames=["Topic", "Description", "OpenAlex-Topic", "Field"],
